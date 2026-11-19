@@ -8,14 +8,14 @@
 # 1. 正式版本迭代时修改 SCRIPT_VERSION，并更新版本备注（保留最新5条）
 # 2. 临时热修/不发版时只修改 SCRIPT_LAST_UPDATE，用于快速识别脚本是否已更新
 #=============================================================================
+# v5.4.22 更新: 纯IPv6机器保护(一键优化跳过禁用IPv6、Realm修复保留原监听)；cloudflared安装先下载到临时文件验证后再替换；Caddy安装按CPU架构选择下载包并在临时目录验证后安装 (by Eric86777)
 # v5.4.21 更新: 修复旧版官方安装(无xray账号、服务以nobody运行、日志属nobody)的Xray卸载被“专用 xray 账号不存在”拦住 (by Eric86777)
 # v5.4.20 更新: 功能3提速与修复：tcp_notsent_lowat恢复内核默认(长距离起步提速)；缓冲区按内存封顶并设置tcp_mem；tcp_rmem起步值改回131072；内核不支持的参数自动注释；多队列网卡保留mq；修复功能3与菜单33端口限速互相覆盖 (by Eric86777)
 # v5.4.19 更新: Xray安装/更新(菜单13→1/11)可选版本：默认稳定版v26.3.27，可选官方最新版并提示客户端要求、需确认；已装更新版本时默认保持，可降回稳定版 (by Eric86777)
 # v5.4.18 更新: 修复新机Xray安装被目录权限误拦(750 root:xray 按实际运行账号判断穿越)；Xray核心默认固定v26.3.27，XRAY_VERSION_OVERRIDE可覆盖 (by Eric86777)
-# v5.4.17 更新: 启动恢复先预检依赖和有效运行环境；隔离代理/DNS/IPv6操作，完整回滚共享恢复组件；修复Xray多实例更新、SS卸载及Snell快照误报 (by Eric86777)
 
-SCRIPT_VERSION="5.4.21"
-SCRIPT_LAST_UPDATE="修复旧版Xray卸载"
+SCRIPT_VERSION="5.4.22"
+SCRIPT_LAST_UPDATE="纯IPv6保护与安装校验"
 #=============================================================================
 
 #=============================================================================
@@ -6714,6 +6714,11 @@ ROLLBACK_SCRIPT
 # Realm 转发首连超时修复（专项优化）
 #=============================================================================
 
+# 没有 IPv4 默认路由视为纯 IPv6 机器（禁用 IPv6 或改 IPv4 监听会断开 SSH/转发）
+has_ipv4_default_route() {
+    [ -n "$(ip -4 route show default 2>/dev/null)" ]
+}
+
 realm_fix_timeout() {
     clear
     echo -e "${gl_kjlan}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${gl_bai}"
@@ -6785,10 +6790,14 @@ SYSC
         # 已写入过的旧键保持原样（无害），不做删除。
 
         # 用文本替换确保 IPv6 监听改为 IPv4
-        sed -i.bak -E 's/"listen"\s*:\s*":::([0-9]+)"/"listen": "0.0.0.0:\1"/g' "$realm_cfg" 2>/dev/null || true
-        sed -i.bak -E 's/"listen"\s*:\s*"\[::\]:([0-9]+)"/"listen": "0.0.0.0:\1"/g' "$realm_cfg" 2>/dev/null || true
-        sed -i.bak 's/:::/0.0.0.0:/g' "$realm_cfg" 2>/dev/null || true
-        echo -e "${gl_lv}  ✓ Realm 配置已优化${gl_bai}"
+        if has_ipv4_default_route; then
+            sed -i.bak -E 's/"listen"\s*:\s*":::([0-9]+)"/"listen": "0.0.0.0:\1"/g' "$realm_cfg" 2>/dev/null || true
+            sed -i.bak -E 's/"listen"\s*:\s*"\[::\]:([0-9]+)"/"listen": "0.0.0.0:\1"/g' "$realm_cfg" 2>/dev/null || true
+            sed -i.bak 's/:::/0.0.0.0:/g' "$realm_cfg" 2>/dev/null || true
+            echo -e "${gl_lv}  ✓ Realm 配置已优化${gl_bai}"
+        else
+            echo -e "${gl_huang}  检测到本机无 IPv4，保留 Realm 原监听地址${gl_bai}"
+        fi
     else
         echo -e "${gl_huang}  未找到 $realm_cfg，跳过 Realm 配置修改${gl_bai}"
     fi
@@ -7582,14 +7591,18 @@ one_click_optimize() {
 
         echo ""
         echo -e "${gl_kjlan}━━━━━━ [4/4] 禁用 IPv6（可选） ━━━━━━${gl_bai}"
-        read -e -p "$(echo -e "${gl_huang}是否永久禁用 IPv6？(Y/N) [Y]: ${gl_bai}")" ipv6_choice
-        ipv6_choice=${ipv6_choice:-Y}
-        if [[ "$ipv6_choice" =~ ^[Yy]$ ]]; then
-            AUTO_MODE=1
-            disable_ipv6_permanent
-            AUTO_MODE=""
+        if ! has_ipv4_default_route; then
+            echo -e "${gl_huang}检测到本机无 IPv4，已跳过禁用 IPv6（避免断开 SSH）${gl_bai}"
         else
-            echo -e "${gl_huang}已跳过 IPv6 禁用${gl_bai}"
+            read -e -p "$(echo -e "${gl_huang}是否永久禁用 IPv6？(Y/N) [Y]: ${gl_bai}")" ipv6_choice
+            ipv6_choice=${ipv6_choice:-Y}
+            if [[ "$ipv6_choice" =~ ^[Yy]$ ]]; then
+                AUTO_MODE=1
+                disable_ipv6_permanent
+                AUTO_MODE=""
+            else
+                echo -e "${gl_huang}已跳过 IPv6 禁用${gl_bai}"
+            fi
         fi
 
         echo ""
@@ -17964,10 +17977,7 @@ configure_cf_tunnel() {
                         ;;
                 esac
                 
-                wget -O /usr/local/bin/cloudflared "$download_url"
-                chmod +x /usr/local/bin/cloudflared
-                
-                if [ $? -eq 0 ]; then
+                if cloudflared_install_from_url "$download_url"; then
                     echo -e "${gl_lv}✅ cloudflared 安装成功${gl_bai}"
                 else
                     echo -e "${gl_hong}❌ cloudflared 安装失败${gl_bai}"
@@ -20029,6 +20039,20 @@ check_port_listening() {
     return 1
 }
 
+# 先下载到临时文件并确认可运行，再替换 /usr/local/bin/cloudflared；失败时原有程序不动
+cloudflared_install_from_url() {
+    local url="$1"
+    local tmp_file
+    tmp_file=$(mktemp /usr/local/bin/.cloudflared.XXXXXX) || return 1
+    if wget -O "$tmp_file" "$url" && [ -s "$tmp_file" ] && chmod 755 "$tmp_file" \
+        && "$tmp_file" --version >/dev/null 2>&1 \
+        && mv -f "$tmp_file" /usr/local/bin/cloudflared; then
+        return 0
+    fi
+    rm -f "$tmp_file"
+    return 1
+}
+
 # 安装 cloudflared
 install_cloudflared() {
     if command -v cloudflared &>/dev/null; then
@@ -20054,7 +20078,7 @@ install_cloudflared() {
             ;;
     esac
 
-    if wget -O /usr/local/bin/cloudflared "$download_url" && chmod +x /usr/local/bin/cloudflared; then
+    if cloudflared_install_from_url "$download_url"; then
         echo -e "${gl_lv}✅ cloudflared 安装成功${gl_bai}"
         return 0
     else
@@ -23928,56 +23952,85 @@ caddy_install() {
     local CADDY_VERSION="${CADDY_DEFAULT_VERSION}"
     local download_success=false
 
+    local cpu_arch caddy_arch
+    cpu_arch=$(uname -m)
+    case "$cpu_arch" in
+        x86_64) caddy_arch="amd64" ;;
+        aarch64|arm64) caddy_arch="arm64" ;;
+        *)
+            echo -e "${gl_hong}❌ 不支持的架构: ${cpu_arch}${gl_bai}"
+            break_end
+            return 1
+            ;;
+    esac
+
+    local tmp_dir
+    if ! tmp_dir=$(mktemp -d); then
+        echo -e "${gl_hong}❌ 无法创建临时目录${gl_bai}"
+        break_end
+        return 1
+    fi
+
     # 下载源列表(按优先级)
     declare -a download_urls=(
-        "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
-        "https://caddyserver.com/api/download?os=linux&arch=amd64"
-        "https://ghproxy.com/https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+        "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_${caddy_arch}.tar.gz"
+        "https://caddyserver.com/api/download?os=linux&arch=${caddy_arch}"
+        "https://ghproxy.com/https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_${caddy_arch}.tar.gz"
     )
 
     # 尝试多个下载源
+    # 下载和解压都在临时目录内完成，验证能运行后才替换 /usr/bin/caddy
     for url in "${download_urls[@]}"; do
         echo "尝试下载: $url"
+        rm -f "$tmp_dir/caddy" "$tmp_dir/caddy.tar.gz"
 
         if [[ "$url" == *.tar.gz ]]; then
             # 下载 tar.gz 格式
-            if curl -fsSL --connect-timeout 10 --max-time 60 "$url" -o /tmp/caddy.tar.gz 2>/dev/null; then
+            if curl -fsSL --connect-timeout 10 --max-time 60 "$url" -o "$tmp_dir/caddy.tar.gz" 2>/dev/null; then
                 echo "解压 Caddy..."
-                if tar -xzf /tmp/caddy.tar.gz -C /tmp/ caddy 2>/dev/null; then
-                    mv /tmp/caddy /usr/bin/caddy
-                    chmod +x /usr/bin/caddy
-                    rm -f /tmp/caddy.tar.gz
-                    download_success=true
-                    break
-                fi
+                tar -xzf "$tmp_dir/caddy.tar.gz" -C "$tmp_dir" caddy 2>/dev/null || rm -f "$tmp_dir/caddy"
             fi
         else
             # 直接下载二进制文件
-            if curl -fsSL --connect-timeout 10 --max-time 60 "$url" -o /usr/bin/caddy 2>/dev/null; then
+            if curl -fsSL --connect-timeout 10 --max-time 60 "$url" -o "$tmp_dir/caddy" 2>/dev/null; then
                 # 验证文件是否有效(检查文件大小)
-                if [ -f /usr/bin/caddy ] && [ -s /usr/bin/caddy ]; then
-                    local file_size=$(stat -f%z /usr/bin/caddy 2>/dev/null || stat -c%s /usr/bin/caddy 2>/dev/null)
+                if [ -f "$tmp_dir/caddy" ] && [ -s "$tmp_dir/caddy" ]; then
+                    local file_size=$(stat -f%z "$tmp_dir/caddy" 2>/dev/null || stat -c%s "$tmp_dir/caddy" 2>/dev/null)
                     # Caddy 二进制文件应该大于 10MB
-                    if [ "$file_size" -gt 10485760 ]; then
-                        chmod +x /usr/bin/caddy
-                        download_success=true
-                        break
-                    else
+                    if [ "$file_size" -le 10485760 ]; then
                         echo "文件大小异常,尝试下一个源..."
-                        rm -f /usr/bin/caddy
+                        rm -f "$tmp_dir/caddy"
                     fi
                 fi
+            else
+                rm -f "$tmp_dir/caddy"
             fi
         fi
+
+        # 在 /usr/bin 内的临时文件上验证（/tmp 可能是 noexec），同一文件系统内 mv 为原子替换
+        if [ -f "$tmp_dir/caddy" ]; then
+            local caddy_tmp
+            if caddy_tmp=$(mktemp /usr/bin/.caddy.XXXXXX); then
+                if cp -f "$tmp_dir/caddy" "$caddy_tmp" && chmod 755 "$caddy_tmp" \
+                    && "$caddy_tmp" version &>/dev/null \
+                    && mv -f "$caddy_tmp" /usr/bin/caddy; then
+                    download_success=true
+                    break
+                fi
+                rm -f "$caddy_tmp"
+            fi
+            echo "下载的 Caddy 无法运行,尝试下一个源..."
+        fi
     done
+    rm -rf "$tmp_dir"
 
     # 检查下载结果
     if [ "$download_success" = false ]; then
         echo -e "${gl_hong}❌ 所有下载源均失败${gl_bai}"
         echo ""
         echo "请手动安装 Caddy:"
-        echo "  wget https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
-        echo "  tar -xzf caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+        echo "  wget https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_${caddy_arch}.tar.gz"
+        echo "  tar -xzf caddy_${CADDY_VERSION}_linux_${caddy_arch}.tar.gz"
         echo "  mv caddy /usr/bin/caddy"
         echo "  chmod +x /usr/bin/caddy"
         echo ""
